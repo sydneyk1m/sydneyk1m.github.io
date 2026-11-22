@@ -126,6 +126,13 @@
     text-align: center;
   }
 
+  .timer-stack { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .timer-wrap.small { padding: 5px 10px; font: inherit; color: inherit; cursor: pointer; }
+  .timer-wrap.small .timer { font-size: 13px; min-width: 7ch; }
+  .timer-wrap.small:hover .timer { text-decoration: underline; text-underline-offset: 4px; }
+  .timer-wrap[hidden] { display: none; }
+  .timer.concealed { visibility: hidden; }
+
   .timer.running { color: var(--white); text-shadow: 0 0 14px rgba(214, 216, 220, .35); }
   .timer.locked { animation: lockFlash 0.4s ease; }
   .timer.copyable { cursor: pointer; }
@@ -302,8 +309,16 @@
 
   <div class="keyboard" id="keyboard"></div>
 
-  <div class="timer-wrap">
-    <div class="timer" id="timer">00:00.000</div>
+  <div class="timer-stack">
+    <div class="timer-wrap">
+      <div class="timer" id="timer">00:00.000</div>
+    </div>
+    <button type="button" class="timer-wrap small" id="timerToggleBtn" title="show or hide the timer">
+      <span class="timer" id="timerToggleLabel">hide timer</span>
+    </button>
+    <button type="button" class="timer-wrap small" id="resultsBtn" title="click to copy your results" hidden>
+      <span class="timer" id="resultsLabel">results</span>
+    </button>
   </div>
 
   <!-- <div class="popup" onclick="myFunction()">POP UP~
@@ -363,7 +378,6 @@ function myFunction() {
   let rafId = null;
   let guessHistory = [];
   let finalTimeText = null;
-  let copyRevertTimeout = null;
   const keyStatus = {};
 
   // ---------------------------- persistence (per-browser, not per-person) ----------------------------
@@ -372,6 +386,7 @@ function myFunction() {
   // word; a future leaderboard would need this same playerId submitted to a real backend.
   const STORAGE_KEY_PLAYER = "pichordle_player_id";
   const STORAGE_KEY_DAILY = "pichordle_daily_result";
+  const STORAGE_KEY_TIMER_HIDDEN = "pichordle_timer_hidden";
 
   function getPlayerId() {
     try {
@@ -409,6 +424,10 @@ function myFunction() {
   const keyboardEl = document.getElementById("keyboard");
   const messageEl = document.getElementById("message");
   const timerEl = document.getElementById("timer");
+  const resultsBtn = document.getElementById("resultsBtn");
+  const resultsLabel = document.getElementById("resultsLabel");
+  const timerToggleBtn = document.getElementById("timerToggleBtn");
+  const timerToggleLabel = document.getElementById("timerToggleLabel");
   const modeLabel = document.getElementById("modeLabel");
   const dayBadge = document.getElementById("dayBadge");
 
@@ -559,16 +578,65 @@ function myFunction() {
     return elapsed;
   }
 
-  function copyTimerText() {
+  // wordle-style share text: header line, then one row of colored squares per guess
+  function buildShareText() {
+    const SQUARES = { correct: "🟩", present: "🟨", absent: "⬜" };
+    const isWin = guessHistory.length > 0 && guessHistory[guessHistory.length - 1] === target;
+    const score = isWin ? guessHistory.length : "X";
+    const grid = guessHistory
+      .map(guess => evaluateGuess(guess, target).map(r => SQUARES[r]).join(""))
+      .join("\n");
+    const [y, m, d] = todayDateStr().split("-");
+    const shortDate = `${Number(m)}/${Number(d)}/${y.slice(2)}`;
+    return `pichordle ${shortDate} ${score}/${MAX_GUESSES} — ${finalTimeText}\n\n${grid}`;
+  }
+
+  // copies text, then briefly flashes "copied" on el before restoring its label
+  function copyWithFlash(text, el, restoreText, timeoutRef) {
     if (!gameOver || !finalTimeText || !navigator.clipboard || !navigator.clipboard.writeText) return;
-    navigator.clipboard.writeText(finalTimeText).then(() => {
-      clearTimeout(copyRevertTimeout);
-      timerEl.textContent = "copied";
-      timerEl.classList.remove("locked");
-      void timerEl.offsetWidth; // restart animation
-      timerEl.classList.add("locked");
-      copyRevertTimeout = setTimeout(() => { timerEl.textContent = finalTimeText; }, 700);
+    navigator.clipboard.writeText(text).then(() => {
+      clearTimeout(timeoutRef.id);
+      el.textContent = "copied";
+      el.classList.remove("locked");
+      void el.offsetWidth; // restart animation
+      el.classList.add("locked");
+      timeoutRef.id = setTimeout(() => { el.textContent = restoreText; }, 700);
     }).catch(() => {}); // clipboard blocked/denied; fail silently
+  }
+
+  const timerCopyRef = { id: null };
+  const resultsCopyRef = { id: null };
+
+  // timer visibility is only a display preference; the clock keeps running underneath
+  let timerHidden = false;
+  try { timerHidden = localStorage.getItem(STORAGE_KEY_TIMER_HIDDEN) === "1"; } catch (e) {}
+
+  function applyTimerVisibility() {
+    const conceal = timerHidden && !gameOver; // always reveal the final time
+    timerEl.classList.toggle("concealed", conceal);
+    timerToggleLabel.textContent = timerHidden ? "show timer" : "hide timer";
+  }
+
+  function toggleTimerVisibility() {
+    timerHidden = !timerHidden;
+    try { localStorage.setItem(STORAGE_KEY_TIMER_HIDDEN, timerHidden ? "1" : "0"); } catch (e) {}
+    applyTimerVisibility();
+    timerToggleBtn.blur(); // otherwise pressing Enter to submit a guess would also re-toggle
+  }
+
+  // the toggle and the results button share one slot: toggle while playing, results once done
+  function updateTimerControls() {
+    timerToggleBtn.hidden = gameOver;
+    resultsBtn.hidden = !gameOver;
+    applyTimerVisibility();
+  }
+
+  function copyTimerText() {
+    copyWithFlash(finalTimeText, timerEl, finalTimeText, timerCopyRef);
+  }
+
+  function copyResultsText() {
+    copyWithFlash(buildShareText(), resultsLabel, "results", resultsCopyRef);
   }
 
   function setMessage(text, kind) {
@@ -635,46 +703,54 @@ function myFunction() {
     rowTiles.forEach((tile, i) => {
       tile.el.style.animationDelay = `${i * 300}ms`;
       tile.el.classList.add("flip", result[i]);
+    });
 
+    // with prefers-reduced-motion the flip animation is turned off, so animationend never fires;
+    // in that case reveal everything at once instead of waiting on it
+    const lastTile = rowTiles[rowTiles.length - 1];
+    const animated = getComputedStyle(lastTile.el).animationName !== "none";
+
+    rowTiles.forEach((tile, i) => {
       setTimeout(() => {
         const letter = tile.letter;
         const rank = { absent: 0, present: 1, correct: 2 };
         const current = keyStatus[letter];
         if (!current || rank[result[i]] > rank[current]) keyStatus[letter] = result[i];
         refreshKeyboardColors();
-      }, i * 300 + 280);
-
-      if (i === rowTiles.length - 1) {
-        tile.el.addEventListener("animationend", function onEnd() {
-          tile.el.removeEventListener("animationend", onEnd);
-          animating = false;
-
-          if (isDecidingRow) {
-            const elapsed = stopTimer();
-            gameOver = true;
-            setKeyboardDisabled(true);
-            finalTimeText = formatTime(elapsed);
-            timerEl.classList.add("copyable");
-            timerEl.title = "click to copy your time";
-            if (isWin) {
-              setMessage(`Solved in ${formatTime(elapsed)}.`, "win");
-            } else {
-              setMessage(`too bad; today's word was ${target} — ${formatTime(elapsed)}.`, "lose");
-            }
-            saveDailyResult({
-              date: todayDateStr(),
-              word: target,
-              guesses: guessHistory.slice(),
-              isWin,
-              elapsedMs: elapsed
-            });
-          } else {
-            currentRow++;
-            currentCol = 0;
-          }
-        }, { once: true });
-      }
+      }, animated ? i * 300 + 280 : 0);
     });
+
+    function finishReveal() {
+      animating = false;
+
+      if (isDecidingRow) {
+        const elapsed = stopTimer();
+        gameOver = true;
+        setKeyboardDisabled(true);
+        finalTimeText = formatTime(elapsed);
+        timerEl.classList.add("copyable");
+        timerEl.title = "click to copy your time";
+        updateTimerControls();
+        if (isWin) {
+          setMessage(`Solved in ${formatTime(elapsed)}.`, "win");
+        } else {
+          setMessage(`too bad; today's word was ${target} — ${formatTime(elapsed)}.`, "lose");
+        }
+        saveDailyResult({
+          date: todayDateStr(),
+          word: target,
+          guesses: guessHistory.slice(),
+          isWin,
+          elapsedMs: elapsed
+        });
+      } else {
+        currentRow++;
+        currentCol = 0;
+      }
+    }
+
+    if (animated) lastTile.el.addEventListener("animationend", finishReveal, { once: true });
+    else finishReveal();
   }
 
   function evaluateGuess(guess, target) {
@@ -705,7 +781,10 @@ function myFunction() {
     startTime = null;
     guessHistory = [];
     finalTimeText = null;
-    clearTimeout(copyRevertTimeout);
+    clearTimeout(timerCopyRef.id);
+    clearTimeout(resultsCopyRef.id);
+    resultsLabel.textContent = "results";
+    updateTimerControls();
     if (rafId !== null) cancelAnimationFrame(rafId);
     rafId = null;
     for (const k in keyStatus) delete keyStatus[k];
@@ -738,6 +817,7 @@ function myFunction() {
     const rank = { absent: 0, present: 1, correct: 2 };
     const COLORS = { correct: "var(--green)", present: "var(--yellow)", absent: "var(--gray)" };
 
+    guessHistory = record.guesses.slice();
     record.guesses.forEach((guess, r) => {
       const result = evaluateGuess(guess, target);
       board[r].tiles.forEach((tile, i) => {
@@ -761,6 +841,7 @@ function myFunction() {
     timerEl.textContent = finalTimeText;
     timerEl.classList.add("copyable");
     timerEl.title = "click to copy your time";
+    updateTimerControls();
 
     if (record.isWin) {
       setMessage(`your time today was ${formatTime(record.elapsedMs)}. come back tomorrow!`, "win");
@@ -777,6 +858,8 @@ function myFunction() {
   });
 
   timerEl.addEventListener("click", copyTimerText);
+  resultsBtn.addEventListener("click", copyResultsText);
+  timerToggleBtn.addEventListener("click", toggleTimerVisibility);
 
   getPlayerId();
   initKeyboard();
